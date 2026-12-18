@@ -217,6 +217,64 @@
 }
 ```
 
+登入後額外會多兩個欄位：`favored`（這本在哪個收藏夾，未收藏為 null）、
+`lastReadChapterId`（最後讀到的章節）。
+
+---
+
+## 6. 閱讀紀錄
+
+對應網站的 `https://n.novelia.cc/read-history`。
+
+**GET** `/user/read-history?page={page}&pageSize={pageSize}`
+
+| 參數 | 型別 | 說明 |
+|------|------|------|
+| `page` | int | 頁碼，從 0 開始 |
+| `pageSize` | int | 每頁筆數 |
+
+**回應：** 與小說列表相同（`items` + `pageNumber` 總頁數），`items` 額外多一個
+`lastReadAt`（Unix timestamp，最後閱讀時間）。
+
+---
+
+## 7. 收藏夾
+
+對應網站的 `https://n.novelia.cc/favorite/web`。
+
+**GET** `/user/favored`
+
+**回應：**
+```json
+{
+  "favoredWeb":   [{ "id": "default", "title": "默认收藏夹" }],
+  "favoredWenku": [{ "id": "default", "title": "默认收藏夹" }]
+}
+```
+
+**GET** `/user/favored-web/{favoredId}?page={page}&pageSize={pageSize}&sort={sort}&...`
+
+| 參數 | 型別 | 說明 |
+|------|------|------|
+| `favoredId` | string | 收藏夾 ID，預設收藏夾是 `default` |
+| `page` | int | 頁碼，從 0 開始 |
+| `pageSize` | int | 每頁筆數 |
+| `sort` | string | **必填**，只接受 `update` / `create`，帶數字會 500 |
+| `query`、`provider`、`type`、`level`、`translate` | | 同小說列表 |
+
+這支端點的參數比小說列表挑剔，踩過的坑：
+
+- 少帶 `sort` 會回 404（而不是 400）。
+- 少帶 `provider` 會回 200 但 `items` 是空的——空字串被當成「不符合任何來源」，
+  所以篩選參數要全部帶齊。
+
+**回應：** 與小說列表相同（`items` + `pageNumber` 總頁數）。
+
+> 其餘 `user/favored-web` 相關端點是寫入用的：`POST` 建立收藏夾、
+> `PUT`／`DELETE /user/favored-web/{id}` 改名與刪除、
+> `PUT`／`DELETE /user/favored-web/{id}/{provider}/{novelId}` 收藏與取消收藏。
+> 本工具只讀不寫，沒有實作。
+
 ---
 
 ## 待確認事項
