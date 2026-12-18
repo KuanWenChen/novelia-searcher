@@ -1,40 +1,49 @@
 # Novelia API Reference
 
-Base URL: `https://n.novelia.cc/api`
+小說相關 Base URL: `https://n.novelia.cc/api`
+論壇相關 Base URL: `https://forum.novelia.cc/api/v1`
 
 ---
 
 ## 1. 論壇文章列表
 
-**GET** `/article?page={page}&pageSize={pageSize}&category={category}`
+> 論壇在 2026-11 改版，從 `https://n.novelia.cc/api/article` 搬到
+> `https://forum.novelia.cc/api/v1`，分頁從 1 開始、時間改為 ISO 8601 字串、
+> 文章 ID 改為數字，回應也用 `total`（總筆數）取代 `pageNumber`（總頁數）。
+
+**GET** `/post/?page={page}&page_size={page_size}&category={category}&sort={sort}`
 
 | 參數 | 型別 | 說明 |
 |------|------|------|
-| `page` | int | 頁碼，從 0 開始 |
-| `pageSize` | int | 每頁筆數 |
-| `category` | string | 分類，已知值：`General`(小說交流)，`Guide`(使用指南)，`Support`(反饋與建議)，但只需統計小說交流|
+| `page` | int | 頁碼，從 1 開始 |
+| `page_size` | int | 每頁筆數，上限 100 |
+| `category` | string | 分類 slug，見 `/category/`：`novel`(小說交流)、`announcements`(公告)、`feedback`(反饋與建議)，只需統計 `novel` |
+| `sort` | string | 只接受 `active`（依最後留言時間新→舊，置頂文章排最前） |
 
 **回應：**
 ```json
 {
+  "total": 738,                 // 總文章數
   "items": [
     {
-      "id": "string",           // 文章 ID
-      "title": "string",        // 文章標題
-      "category": "string",     // 分類
-      "locked": false,          // 是否鎖定
-      "pinned": false,          // 是否置頂
-      "hidden": false,          // 是否隱藏
-      "numViews": 20122,        // 瀏覽次數
-      "numComments": 3956,      // 留言數量
-      "user": {
-        "username": "string"    // 發文者
-      },
-      "createAt": 1739734288,   // 建立時間 (Unix timestamp)
-      "updateAt": 1742489964    // 更新時間 (Unix timestamp)
+      "id": 1021,                               // 文章 ID（數字）
+      "categoryId": 100,
+      "title": "string",
+      "authorId": 41882,
+      "authorUsername": "string",
+      "authorBlocked": false,
+      "status": 0,                              // 0: 正常、2: 已刪除
+      "viewsCount": 5856,
+      "commentsCount": 472,
+      "commentsLocked": false,
+      "pinOrder": 0,                            // 置頂順序，未置頂為 null
+      "favorited": false,
+      "createdAt": "2026-08-08T20:51:26.252Z",  // ISO 8601
+      "updatedAt": "2026-11-29T15:33:36.429266Z",
+      "activeAt": "2026-11-30T07:58:17.885298Z",// 最後留言時間
+      "tags": [{ "id": 6, "name": "討論", "color": 5 }]
     }
-  ],
-  "pageNumber": 30              // 總頁數
+  ]
 }
 ```
 
@@ -42,75 +51,76 @@ Base URL: `https://n.novelia.cc/api`
 
 ## 2. 論壇文章內容
 
-**GET** `/article/{articleId}`
+**GET** `/post/{postId}`
 
 | 參數 | 型別 | 說明 |
 |------|------|------|
-| `articleId` | string | 文章 ID |
+| `postId` | int | 文章 ID |
 
-**回應：**
-```json
-{
-  "id": "string",
-  "title": "string",
-  "content": "string",         // Markdown 格式
-  "category": "string",
-  "locked": true,
-  "pinned": true,
-  "hidden": false,
-  "numViews": 10475,
-  "numComments": 962,
-  "user": {
-    "username": "string"
-  },
-  "createAt": 1693704832,
-  "updateAt": 1745258734
-}
-```
+**回應：** 與列表項目相同，額外多一個 `content`（Markdown 格式）。
 
 ---
 
-## 3. 留言列表（通用）
+## 3. 論壇文章留言
 
-適用於論壇文章留言與小說留言，差異在 `site` 參數格式。
-
-**GET** `/comment?page={page}&pageSize={pageSize}&site={site}`
+**GET** `/post/{postId}/comment?page={page}&page_size={page_size}`
 
 | 參數 | 型別 | 說明 |
 |------|------|------|
-| `page` | int | 頁碼，從 0 開始 |
-| `pageSize` | int | 每頁筆數 |
-| `site` | string | 論壇文章：`article-{articleId}`；小說：`web-{provider}-{novelId}` |
+| `postId` | int | 文章 ID |
+| `page` | int | 頁碼，從 1 開始 |
+| `page_size` | int | 每頁筆數，上限 100 |
 
 **回應：**
 ```json
 {
+  "total": 401,                 // 根留言總數（不含巢狀回覆）
   "items": [
     {
-      "id": "string",
-      "user": {
-        "username": "string"
-      },
+      "id": 327360,
+      "postId": 1021,
+      "rootId": null,           // 根留言為 null，回覆則是根留言 ID
       "content": "string",
-      "hidden": false,
-      "createAt": 1710064609,   // Unix timestamp
-      "numReplies": 1,
-      "replies": [
-        {
-          "id": "string",
-          "user": { "username": "string" },
-          "content": "string",
-          "hidden": false,
-          "createAt": 1710064609,
-          "numReplies": 0,
-          "replies": []
-        }
-      ]
+      "authorId": 59605,
+      "authorUsername": "string",
+      "authorBlocked": false,
+      "status": 0,              // 2: 已刪除，content 為空字串
+      "createdAt": "2026-11-30T07:58:17.883079Z",
+      "updatedAt": "2026-11-30T07:58:17.883079Z",
+      "replyCount": 0,
+      "replies": {              // 注意：是物件而非陣列，且 items 只有前幾筆
+        "total": 1,
+        "items": [ /* 同上，但沒有 replies 欄位 */ ]
+      }
     }
-  ],
-  "pageNumber": 27             // 總頁數
+  ]
 }
 ```
+
+`replies.items` 被截斷時（`len(items) < total`），用下面的端點取回完整回覆。
+
+---
+
+## 3b. 根留言的回覆
+
+**GET** `/post/{postId}/comment/{rootId}/reply?page={page}&page_size={page_size}`
+
+回應格式為 `{"total": int, "items": [...]}`，巢狀只有一層（回覆沒有回覆）。
+
+---
+
+## 3c. 小說留言
+
+小說頁的留言也掛在論壇上，但走另一組 external 端點。
+
+**GET** `/external/comment/novel/{site}?page={page}&page_size={page_size}`
+
+| 參數 | 型別 | 說明 |
+|------|------|------|
+| `site` | string | `web-{provider}-{novelId}` |
+
+**回應：** 與文章留言相同，只是欄位 `postId` 換成 `subjectKey`（值為 `site`）。
+取留言數時用 `page_size=1` 再讀 `total` 即可。
 
 ---
 

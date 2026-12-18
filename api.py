@@ -1,57 +1,160 @@
 import re
+from datetime import datetime
+
 import httpx
 
 BASE_URL = "https://n.novelia.cc/api"
+FORUM_BASE_URL = "https://forum.novelia.cc/api/v1"
+FORUM_CATEGORY = "novel"
+
 NOVELIA_LINK_PATTERN = re.compile(
     r"(?:https?://)?n\.novelia\.cc/novel/([A-Za-z0-9_]+)/([A-Za-z0-9_-]+)"
 )
 
 
+def _parse_iso_ts(value: str | None) -> int:
+    """將 API 的 ISO 8601 時間字串轉為 Unix 秒數，無法解析時回傳 0。"""
+    if not value:
+        return 0
+    try:
+        return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return 0
+
+
+def _normalize_post(post: dict) -> dict:
+    """將論壇 API 的文章欄位轉為程式內部使用的格式。
+
+    id 轉成字串（快取以 JSON 儲存，key 一律會變成字串），並補上
+    createAt／updateAt（Unix 秒數）。updateAt 取 activeAt，也就是最後
+    一則留言的時間，這樣新留言也會讓快取失效。
+    """
+    return {
+        **post,
+        "id": str(post["id"]),
+        "createAt": _parse_iso_ts(post.get("createdAt")),
+        "updateAt": _parse_iso_ts(post.get("activeAt") or post.get("updatedAt")),
+    }
+
+
 class NoveliaAPI:
+    """小說站（n.novelia.cc）與論壇（forum.novelia.cc）的 API 客戶端。
+
+    兩邊的分頁慣例不同（小說站 0-based、論壇 1-based），對外一律用
+    0-based，論壇的 +1 在本類別內部處理。
+    """
+
+    FORUM_MAX_PAGE_SIZE = 100
+
     def __init__(self, token: str, scan_interval: float = 5.0):
         self.scan_interval = scan_interval
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
         self.client = httpx.Client(
-            base_url=BASE_URL,
-            headers={"Authorization": f"Bearer {token}"} if token else {},
-            timeout=30.0,
+            base_url=BASE_URL, headers=headers, timeout=30.0,
+        )
+        self.forum_client = httpx.Client(
+            base_url=FORUM_BASE_URL, headers=headers, timeout=30.0,
         )
 
     def close(self):
         self.client.close()
+        self.forum_client.close()
 
-    def _get(self, path: str, params: dict | None = None) -> dict:
-        resp = self.client.get(path, params=params)
+    def _request(self, client: httpx.Client, path: str,
+                 params: dict | None = None) -> dict:
+        resp = client.get(path, params=params)
         if resp.status_code == 401:
             raise PermissionError("Token 已過期或無效，請更新 config.json 中的 token。")
         resp.raise_for_status()
         return resp.json()
 
+    def _get(self, path: str, params: dict | None = None) -> dict:
+        return self._request(self.client, path, params)
+
+    def _forum_get(self, path: str, params: dict | None = None) -> dict:
+        return self._request(self.forum_client, path, params)
+
     # ── 論壇 ──
 
-    def get_article_list(self, page: int = 0, page_size: int = 20, category: str = "General") -> dict:
-        return self._get("/article", params={
-            "page": page, "pageSize": page_size, "category": category,
+    def get_post_list(self, page: int = 0, page_size: int = 40,
+                      category: str = FORUM_CATEGORY,
+                      sort: str = "active") -> dict:
+        """取得論壇文章列表，回傳 {"total": 總篇數, "items": [...]}。
+
+        sort="active" 代表依最後留言時間新→舊排序（置頂文章排在最前）。
+        """
+        data = self._forum_get("/post/", params={
+            "page": page + 1, "page_size": page_size,
+            "category": category, "sort": sort,
+        })
+        return {
+            "total": data["total"],
+            "items": [_normalize_post(p) for p in data["items"]],
+        }
+
+    def get_post(self, post_id: str) -> dict:
+        return _normalize_post(self._forum_get(f"/post/{post_id}"))
+
+    def get_post_comments(self, post_id: str, page: int = 0,
+                          page_size: int = FORUM_MAX_PAGE_SIZE) -> dict:
+        """取得某篇文章的根留言，回傳 {"total": 根留言數, "items": [...]}。"""
+        return self._forum_get(f"/post/{post_id}/comment", params={
+            "page": page + 1, "page_size": page_size,
         })
 
-    def get_article(self, article_id: str) -> dict:
-        return self._get(f"/article/{article_id}")
+    def get_comment_replies(self, post_id: str, comment_id: str, page: int = 0,
+                            page_size: int = FORUM_MAX_PAGE_SIZE) -> dict:
+        return self._forum_get(
+            f"/post/{post_id}/comment/{comment_id}/reply", params={
+                "page": page + 1, "page_size": page_size,
+            })
 
-    def get_comments(self, site: str, page: int = 0, page_size: int = 50) -> dict:
-        return self._get("/comment", params={
-            "page": page, "pageSize": page_size, "site": site,
-        })
+    def _flatten_replies(self, post_id: str, comment: dict):
+        """把留言的 replies 從 {"total", "items"} 攤平成 list。
 
-    def get_all_comments(self, site: str, page_size: int = 50) -> list[dict]:
-        """取得某個 site 的所有留言（自動翻頁）。"""
-        all_items = []
+        列表回應只會內嵌前幾筆回覆，被截斷時改成自己翻頁取回全部，
+        讓留言與回覆的結構一致（遞迴取連結時可以直接往下走）。
+        """
+        replies = comment.get("replies") or {}
+        items = list(replies.get("items") or [])
+        if len(items) >= replies.get("total", len(items)):
+            comment["replies"] = items
+            return
+
+        items = []
         page = 0
         while True:
-            data = self.get_comments(site, page=page, page_size=page_size)
-            all_items.extend(data["items"])
-            if page + 1 >= data["pageNumber"]:
+            data = self.get_comment_replies(post_id, comment["id"], page=page)
+            items.extend(data["items"])
+            if not data["items"] or len(items) >= data["total"]:
                 break
             page += 1
+        comment["replies"] = items
+
+    def get_all_post_comments(self, post_id: str,
+                              page_size: int = FORUM_MAX_PAGE_SIZE) -> list[dict]:
+        """取得某篇文章的所有留言（自動翻頁，並補齊被截斷的巢狀回覆）。"""
+        all_items: list[dict] = []
+        page = 0
+        while True:
+            data = self.get_post_comments(post_id, page=page, page_size=page_size)
+            all_items.extend(data["items"])
+            if not data["items"] or len(all_items) >= data["total"]:
+                break
+            page += 1
+        for comment in all_items:
+            self._flatten_replies(post_id, comment)
         return all_items
+
+    def get_novel_comments(self, site: str, page: int = 0,
+                           page_size: int = 20) -> dict:
+        """取得小說頁的留言（掛在論壇的 external comment）。
+
+        site 格式為 "web-{provider}-{novelId}"。
+        """
+        return self._forum_get(f"/external/comment/novel/{site}", params={
+            "page": page + 1, "page_size": page_size,
+        })
 
     # ── 小說 ──
 
@@ -68,10 +171,21 @@ class NoveliaAPI:
         return self._get(f"/novel/{provider}/{novel_id}")
 
     def get_novel_comment_count(self, provider: str, novel_id: str) -> int:
-        """取得小說的留言總頁數（用第一頁的 pageNumber 推算）。"""
-        data = self.get_comments(f"web-{provider}-{novel_id}", page=0, page_size=1)
-        return data["pageNumber"]
+        """取得小說的根留言總數。"""
+        data = self.get_novel_comments(f"web-{provider}-{novel_id}",
+                                       page=0, page_size=1)
+        return data["total"]
 
+
+def merged_keywords(info: dict) -> list[str]:
+    """把 attentions 併進 keywords 後回傳（去重，attentions 排前面）。
+
+    R18、残酷描写 這類分級資訊 API 放在 attentions 而不是 keywords，
+    讀取時合併才能和一般標籤一起顯示與篩選。原始資料與快取的結構
+    不變，attentions 仍保留給 R18 判斷使用。
+    """
+    merged = list(info.get("attentions") or []) + list(info.get("keywords") or [])
+    return list(dict.fromkeys(merged))
 
 
 def extract_novel_links(text: str) -> list[tuple[str, str]]:

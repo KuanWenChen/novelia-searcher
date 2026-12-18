@@ -1,3 +1,5 @@
+import ctypes
+import ctypes.wintypes
 import datetime
 import json
 import logging
@@ -23,7 +25,7 @@ from textual.screen import Screen
 from textual.reactive import reactive
 import queue
 
-from api import NoveliaAPI
+from api import NoveliaAPI, merged_keywords
 
 _s2twp = None
 _s2twp_lock = threading.Lock()
@@ -45,6 +47,38 @@ def _init_s2twp():
 
 log = logging.getLogger("ui")
 
+
+def _change_console_font_size(delta: int):
+    """透過 Windows Console API 調整終端字體大小。"""
+    STD_OUTPUT_HANDLE = -11
+    handle = ctypes.windll.kernel32.GetStdHandle(STD_OUTPUT_HANDLE)
+
+    class COORD(ctypes.Structure):
+        _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+    class CONSOLE_FONT_INFOEX(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", ctypes.wintypes.ULONG),
+            ("nFont", ctypes.wintypes.DWORD),
+            ("dwFontSize", COORD),
+            ("FontFamily", ctypes.c_uint),
+            ("FontWeight", ctypes.c_uint),
+            ("FaceName", ctypes.c_wchar * 32),
+        ]
+
+    font_info = CONSOLE_FONT_INFOEX()
+    font_info.cbSize = ctypes.sizeof(CONSOLE_FONT_INFOEX)
+    ctypes.windll.kernel32.GetCurrentConsoleFontEx(
+        handle, False, ctypes.byref(font_info)
+    )
+    new_y = max(8, font_info.dwFontSize.Y + delta)
+    if new_y == font_info.dwFontSize.Y:
+        return
+    font_info.dwFontSize.Y = new_y
+    font_info.dwFontSize.X = 0  # 讓 Windows 自動計算寬度
+    ctypes.windll.kernel32.SetCurrentConsoleFontEx(
+        handle, False, ctypes.byref(font_info)
+    )
 
 
 # cmd.exe 下 Ambiguous 寬度字元顯示為 2 格，但 Rich 算 1 格。
@@ -959,7 +993,7 @@ class RecommendScreen(NovelListScreen):
                 cached = self._novel_cache.get(key)
             if cached:
                 title = cached.get("title", key)
-                keywords = cached.get("keywords", [])
+                keywords = merged_keywords(cached)
                 novel_comment_count = cached.get("novel_comment_count", 0)
                 attentions = cached.get("attentions", [])
                 novel_type = cached.get("type", "")
@@ -1262,12 +1296,14 @@ class TrackingScreen(NovelListScreen):
                 cached = self._novel_cache.get(key)
             if cached:
                 title = cached.get("title", key)
-                keywords = cached.get("keywords", [])
+                keywords = merged_keywords(cached)
+                attentions = cached.get("attentions", [])
                 novel_type = cached.get("type", "")
                 last_updated_at = cached.get("last_updated_at", 0)
             else:
                 title = key
                 keywords = []
+                attentions = []
                 novel_type = ""
                 last_updated_at = 0
 
@@ -1280,6 +1316,7 @@ class TrackingScreen(NovelListScreen):
                 "tracked_at": entry.get("tracked_at", 0),
                 "no_refresh": entry.get("no_refresh", False),
                 "keywords": keywords,
+                "attentions": attentions,
                 "link": f"https://n.novelia.cc/novel/{provider}/{novel_id}",
             })
 
@@ -1329,6 +1366,10 @@ class TrackingScreen(NovelListScreen):
         for i, item in enumerate(self.items):
             if filter_lower and filter_lower not in self._get_display_title(item).lower():
                 continue
+            if self._tag_filter:
+                item_tags = {normalize_tag(t) for t in item.get("keywords") or []}
+                if not all(group & item_tags for group in self._tag_filter):
+                    continue
             result.append((i, item))
         return result
 
@@ -1376,6 +1417,8 @@ class TrackingScreen(NovelListScreen):
                 parts.append("檢查更新中...")
         else:
             parts.append("更新完成")
+        if self._tag_filter:
+            parts.append(f"標籤篩選: {len(self._tag_filter)} 組")
         status = self.query_one("#status-bar", Label)
         status.update("    ".join(parts))
 
@@ -1526,6 +1569,20 @@ class NoveliaApp(App):
     """
 
     TITLE = "Novelia Searcher"
+
+    def on_key(self, event):
+        # Ctrl+= (放大) / Ctrl+- (縮小) 調整終端字體大小
+        # 終端送出的按鍵名稱不一定是 ctrl+equal，需要多種名稱都攔截
+        key = event.key
+        log.info(f"按鍵事件: key={key!r} character={event.character!r}")
+        if key in ("ctrl+equal", "ctrl+plus_sign", "ctrl+=", "ctrl+shift+equal"):
+            _change_console_font_size(2)
+            self.refresh()
+            event.prevent_default()
+        elif key in ("ctrl+minus", "ctrl+hyphen_minus", "ctrl+-", "ctrl+underscore"):
+            _change_console_font_size(-2)
+            self.refresh()
+            event.prevent_default()
 
     def __init__(self, api: NoveliaAPI, cache_dir: str = "./cache"):
         log.info("NoveliaApp.__init__ 開始")

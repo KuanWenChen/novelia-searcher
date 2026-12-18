@@ -2,7 +2,7 @@ import json
 import os
 import time
 
-from api import NoveliaAPI
+from api import NoveliaAPI, merged_keywords
 
 COMMENT_COUNT_CACHE_FILE = "comment_count_cache.json"
 CACHE_TTL = 7 * 24 * 60 * 60  # 7 天
@@ -42,6 +42,7 @@ def search_novels(
     items = data["items"]
     for item in items:
         item["commentCount"] = "..."
+        item["keywords"] = merged_keywords(item)
     return items, data["pageNumber"]
 
 

@@ -1,9 +1,11 @@
 import json
+import math
 import os
 import time
 from collections import defaultdict
 
-from api import NoveliaAPI, extract_novel_links, extract_links_from_comments
+from api import (NoveliaAPI, extract_novel_links,
+                 extract_links_from_comments, merged_keywords)
 
 CACHE_FILE = "forum_cache.json"
 NOVEL_INFO_CACHE_FILE = "novel_info_cache.json"
@@ -15,6 +17,15 @@ def get_cache_path(cache_dir: str) -> str:
     return os.path.join(cache_dir, CACHE_FILE)
 
 
+def drop_legacy_entries(data: dict[str, dict]) -> dict[str, dict]:
+    """丟掉舊論壇 API 留下的快取項目。
+
+    舊 API 的文章 ID 是 24 碼 ObjectId，新論壇 API 改成數字且兩者無法
+    對應，混在一起會重複統計，所以載入時直接捨棄。
+    """
+    return {k: v for k, v in data.items() if k == "_meta" or k.isdigit()}
+
+
 def load_cache(cache_dir: str) -> dict[str, dict]:
     """載入快取，回傳 {article_id: {article, comments, updateAt}}。"""
     path = get_cache_path(cache_dir)
@@ -24,8 +35,8 @@ def load_cache(cache_dir: str) -> dict[str, dict]:
         data = json.load(f)
     # 相容舊格式（list）→ 轉換為新格式（dict）
     if isinstance(data, list):
-        return {entry["article"]["id"]: entry for entry in data}
-    return data
+        data = {entry["article"]["id"]: entry for entry in data}
+    return drop_legacy_entries(data)
 
 
 def save_cache(cache_dir: str, data: dict[str, dict]):
@@ -72,8 +83,8 @@ def scan_forum_incremental(api: NoveliaAPI, cache_dir: str,
     cached_total_pages = cached_meta.get("total_pages", -1)
 
     page_size = 40
-    first_page = api.get_article_list(page=0, page_size=page_size)
-    total_pages = first_page["pageNumber"]
+    first_page = api.get_post_list(page=0, page_size=page_size)
+    total_pages = math.ceil(first_page["total"] / page_size)
 
     cached_article_count = len(_cache_articles(cache))
     can_early_exit = (not full_scan
@@ -103,8 +114,8 @@ def scan_forum_incremental(api: NoveliaAPI, cache_dir: str,
                 time.sleep(api.scan_interval)
                 if on_progress:
                     on_progress(article_index, -1, f"掃描文章 {article_index}")
-                article = api.get_article(aid)
-                comments = api.get_all_comments(f"article-{aid}")
+                article = api.get_post(aid)
+                comments = api.get_all_post_comments(aid)
                 entry = {"article": article, "comments": comments,
                          "updateAt": update_at}
                 cache[aid] = entry
@@ -146,7 +157,7 @@ def scan_forum_incremental(api: NoveliaAPI, cache_dir: str,
                 break
 
             time.sleep(api.scan_interval)
-            page_data = api.get_article_list(page=p, page_size=page_size)
+            page_data = api.get_post_list(page=p, page_size=page_size)
             page_articles = [
                 (item["id"], item.get("updateAt", 0))
                 for item in page_data["items"]
@@ -252,7 +263,7 @@ def load_stats_cache(cache_dir: str) -> dict[str, dict]:
     if not os.path.exists(path):
         return {}
     with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        return drop_legacy_entries(json.load(f))
 
 
 def save_stats_cache(cache_dir: str, data: dict[str, dict]):
@@ -356,7 +367,7 @@ def prepare_recommend_data(stats: dict[tuple[str, str], dict],
         cached = novel_cache.get(key)
         if cached:
             title = cached.get("title", key)
-            keywords = cached.get("keywords", [])
+            keywords = merged_keywords(cached)
             novel_comment_count = cached.get("novel_comment_count", 0)
             attentions = cached.get("attentions", [])
             novel_type = cached.get("type", "")
@@ -408,8 +419,7 @@ def fetch_novel_info(api: NoveliaAPI, provider: str, novel_id: str) -> dict | No
         detail = api.get_novel_detail(provider, novel_id)
         title = detail.get("titleZh") or detail.get("titleJp") or f"{provider}/{novel_id}"
         keywords = detail.get("keywords") or []
-        comment_data = api.get_comments(f"web-{provider}-{novel_id}", page=0, page_size=1)
-        novel_comment_count = comment_data.get("pageNumber", 0)
+        novel_comment_count = api.get_novel_comment_count(provider, novel_id)
         return {
             "title": title,
             "keywords": keywords,
