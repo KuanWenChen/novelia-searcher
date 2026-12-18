@@ -6,6 +6,7 @@ import httpx
 BASE_URL = "https://n.novelia.cc/api"
 FORUM_BASE_URL = "https://forum.novelia.cc/api/v1"
 FORUM_CATEGORY = "novel"
+DEFAULT_PROVIDERS = "kakuyomu,syosetu,novelup,hameln,pixiv,alphapolis"
 
 NOVELIA_LINK_PATTERN = re.compile(
     r"(?:https?://)?n\.novelia\.cc/novel/([A-Za-z0-9_]+)/([A-Za-z0-9_-]+)"
@@ -159,7 +160,7 @@ class NoveliaAPI:
     # ── 小說 ──
 
     def search_novels(self, page: int = 0, page_size: int = 20, query: str = "",
-                      provider: str = "kakuyomu,syosetu,novelup,hameln,pixiv,alphapolis",
+                      provider: str = DEFAULT_PROVIDERS,
                       novel_type: int = 0, level: int = 0, translate: int = 0, sort: int = 0) -> dict:
         return self._get("/novel", params={
             "page": page, "pageSize": page_size, "query": query,
@@ -175,6 +176,35 @@ class NoveliaAPI:
         data = self.get_novel_comments(f"web-{provider}-{novel_id}",
                                        page=0, page_size=1)
         return data["total"]
+
+    # ── 使用者 ──
+
+    def get_read_history(self, page: int = 0, page_size: int = 30) -> dict:
+        """取得閱讀紀錄，回傳 {"items": [...], "pageNumber": 總頁數}。
+
+        items 的欄位與小說列表相同，額外多一個 lastReadAt（Unix 秒數）。
+        """
+        return self._get("/user/read-history", params={
+            "page": page, "pageSize": page_size,
+        })
+
+    def get_favored_list(self) -> dict:
+        """取得收藏夾清單，回傳 {"favoredWeb": [{id, title}], "favoredWenku": [...]}。"""
+        return self._get("/user/favored")
+
+    def get_favored_web(self, favored_id: str = "default", page: int = 0,
+                        page_size: int = 30, sort: str = "update") -> dict:
+        """取得某個收藏夾中的網路小說，回傳 {"items": [...], "pageNumber": 總頁數}。
+
+        這支端點的參數比小說列表挑剔：sort 少帶會 404，且只接受字串
+        （"update" / "create"，帶數字會 500）；provider 少帶會被當成空的
+        來源過濾條件，回傳空列表，所以篩選參數一律全部帶上。
+        """
+        return self._get(f"/user/favored-web/{favored_id}", params={
+            "page": page, "pageSize": page_size, "query": "",
+            "provider": DEFAULT_PROVIDERS, "type": 0,
+            "level": 0, "translate": 0, "sort": sort,
+        })
 
 
 def merged_keywords(info: dict) -> list[str]:

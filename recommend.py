@@ -273,7 +273,7 @@ def save_stats_cache(cache_dir: str, data: dict[str, dict]):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def _redirect_key(p: str, nid: str) -> tuple[str, str]:
+def redirect_key(p: str, nid: str) -> tuple[str, str]:
     """套用重導向，回傳 (provider, novel_id)。"""
     raw = f"{p}/{nid}"
     target = _novel_redirect.get(raw, raw)
@@ -292,7 +292,7 @@ def build_stats_from_article_stats(
 
         seen_in_article: set[tuple[str, str]] = set()
         for p, nid in adata.get("article_links", []):
-            key = _redirect_key(p, nid)
+            key = redirect_key(p, nid)
             if key not in seen_in_article:
                 if key not in stats:
                     stats[key] = {"article_count": 0, "comment_count": 0,
@@ -304,7 +304,7 @@ def build_stats_from_article_stats(
 
         seen_in_comments: set[tuple[str, str]] = set()
         for p, nid in adata.get("comment_links", []):
-            key = _redirect_key(p, nid)
+            key = redirect_key(p, nid)
             if key not in seen_in_comments:
                 if key not in stats:
                     stats[key] = {"article_count": 0, "comment_count": 0,
@@ -355,12 +355,16 @@ def save_fail_cache(cache_dir: str, data: dict[str, int]):
 
 
 def prepare_recommend_data(stats: dict[tuple[str, str], dict],
-                           cache_dir: str) -> list[dict]:
+                           cache_dir: str,
+                           novel_cache: dict[str, dict] | None = None) -> list[dict]:
     """從統計資料建立推薦列表，已快取的小說資訊直接套用。
 
     回傳排序後的列表，尚未取得資訊的項目 enriched=False。
+    points／visited 是後加的快取欄位，舊項目沒有；評價本來就可能是 0 分，
+    所以另外用 has_rating 標示「這筆到底抓過評價沒有」。
     """
-    novel_cache = load_novel_info_cache(cache_dir)
+    if novel_cache is None:
+        novel_cache = load_novel_info_cache(cache_dir)
     results = []
     for (provider, novel_id), val in stats.items():
         key = f"{provider}/{novel_id}"
@@ -371,6 +375,9 @@ def prepare_recommend_data(stats: dict[tuple[str, str], dict],
             novel_comment_count = cached.get("novel_comment_count", 0)
             attentions = cached.get("attentions", [])
             novel_type = cached.get("type", "")
+            points = cached.get("points", 0)
+            visited = cached.get("visited", 0)
+            has_rating = "points" in cached
             last_updated_at = cached.get("last_updated_at", 0)
             cached_at = cached.get("cached_at", 0)
             enriched = True
@@ -380,6 +387,9 @@ def prepare_recommend_data(stats: dict[tuple[str, str], dict],
             novel_comment_count = 0
             attentions = []
             novel_type = ""
+            points = 0
+            visited = 0
+            has_rating = False
             last_updated_at = 0
             cached_at = 0
             enriched = False
@@ -392,10 +402,14 @@ def prepare_recommend_data(stats: dict[tuple[str, str], dict],
             "article_count": val["article_count"],
             "comment_count": val["comment_count"],
             "novel_comment_count": novel_comment_count,
+            "last_mentioned_at": val.get("last_mentioned_at", 0),
             "link": f"https://n.novelia.cc/novel/{provider}/{novel_id}",
             "keywords": keywords,
             "attentions": attentions,
             "novel_type": novel_type,
+            "points": points,
+            "visited": visited,
+            "has_rating": has_rating,
             "last_updated_at": last_updated_at,
             "cached_at": cached_at,
             "enriched": enriched,
@@ -403,6 +417,19 @@ def prepare_recommend_data(stats: dict[tuple[str, str], dict],
 
     results.sort(key=lambda x: x["total_count"], reverse=True)
     return results
+
+
+def build_candidate_pool(cache_dir: str,
+                         novel_cache: dict[str, dict] | None = None) -> list[dict]:
+    """只讀快取（不發請求）組出推薦候選池。
+
+    把 stats_cache 的聚合統計與 novel_info_cache 的小說資訊接起來，
+    供個人化推薦評分使用。novel_cache 可以傳入已載入的小說資訊快取，
+    避免重複讀取這個檔案（約 4 MB）。
+    """
+    article_stats = load_stats_cache(cache_dir)
+    stats = build_stats_from_article_stats(article_stats)
+    return prepare_recommend_data(stats, cache_dir, novel_cache=novel_cache)
 
 
 def _last_toc_created_at(detail: dict) -> int:
@@ -414,7 +441,11 @@ def _last_toc_created_at(detail: dict) -> int:
 
 
 def fetch_novel_info(api: NoveliaAPI, provider: str, novel_id: str) -> dict | None:
-    """從 API 取得單部小說的標題、標籤、留言數。失敗回傳 None。"""
+    """從 API 取得單部小說的標題、標籤、留言數、評價。失敗回傳 None。
+
+    points（原站評價分數）與 visited（站內瀏覽數）是後來才加的欄位，
+    既有快取不會有，讀取端要容忍缺值。
+    """
     try:
         detail = api.get_novel_detail(provider, novel_id)
         title = detail.get("titleZh") or detail.get("titleJp") or f"{provider}/{novel_id}"
@@ -426,6 +457,9 @@ def fetch_novel_info(api: NoveliaAPI, provider: str, novel_id: str) -> dict | No
             "novel_comment_count": novel_comment_count,
             "attentions": detail.get("attentions") or [],
             "type": detail.get("type", ""),
+            "points": detail.get("points", 0),
+            "visited": detail.get("visited", 0),
+            "total_characters": detail.get("totalCharacters", 0),
             "last_updated_at": _last_toc_created_at(detail),
             "cached_at": int(time.time()),
         }

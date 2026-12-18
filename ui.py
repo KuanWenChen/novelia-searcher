@@ -26,6 +26,7 @@ from textual.reactive import reactive
 import queue
 
 from api import NoveliaAPI, merged_keywords
+from personalize import get_bookmark_path
 
 _s2twp = None
 _s2twp_lock = threading.Lock()
@@ -1253,6 +1254,420 @@ class RecommendScreen(NovelListScreen):
         self._cancel_event.set()
 
 
+# ── 個人化推薦列表頁 ──
+
+class AutoRecommendScreen(NovelListScreen):
+    """依閱讀紀錄與收藏的口味，為論壇推薦快取中的小說評分排序。
+
+    兩個背景執行緒：
+      * _prepare_worker —— 讀快取組出候選池、抓使用者的閱讀紀錄與收藏、
+        算出口味畫像後評分。
+      * _rating_worker —— 為分數最高的前幾百筆補抓原站評價（points），
+        補到的部分會即時重算分數。
+    """
+
+    BINDINGS = NovelListScreen.BINDINGS + [
+        Binding("w", "cycle_type_filter", "篩選狀態"),
+        Binding("e", "cycle_exclude", "切換排除"),
+        Binding("u", "refresh_profile", "重抓閱讀紀錄"),
+    ]
+
+    SORT_MODES = [("推薦分數", "score")] + NovelListScreen.SORT_MODES[1:]
+
+    TYPE_FILTERS = [
+        ("全部", None),
+        ("連載", "连载中"),
+        ("完結", "已完结"),
+        ("短篇", "短篇"),
+    ]
+
+    # 已讀過、已收藏或已加書籤的作品沒有再推薦的必要，預設排除
+    EXCLUDE_MODES = [
+        ("已讀/收藏/書籤/追蹤", "all"),
+        ("僅收藏與書籤", "saved"),
+        ("不排除", "none"),
+    ]
+
+    MATCH_TAG_WIDTH = 40
+    KEYWORD_WIDTH = 50
+    TITLE_WIDTH = 110
+    PAGE_SIZE = 100
+    # 補抓評價的筆數上限（每筆 2 次請求，抓太多會等很久）
+    RATING_FETCH_LIMIT = 200
+
+    def __init__(self, api: NoveliaAPI, cache_dir: str):
+        super().__init__(api, title="個人化推薦")
+        self._cache_dir = cache_dir
+        self._cancel_event = threading.Event()
+        self._pool: list[dict] = []
+        self._pool_by_key: dict[str, dict] = {}
+        self._novel_info: dict[str, dict] = {}
+        self._profile: dict = {}
+        self._bookmarks: list[dict] = []
+        self._bookmark_path = get_bookmark_path()
+        self._tracked_keys: set[str] = set()
+        self._scored: list[dict] = []
+        self._state_lock = threading.Lock()
+        self._scored_once = threading.Event()
+        self._prepare_done = threading.Event()
+        self._rating_done = threading.Event()
+        self._prepare_status = "載入快取中..."
+        self._rating_status = ""
+        self._type_filter_index = 0
+        self._exclude_index = 0
+
+    def _setup_columns(self, table: DataTable):
+        table.add_columns(" ", "標題", "分數", "狀態", "最後更新",
+                          "總提到", "小說留言數", "評價", "命中標籤")
+
+    def _load_data(self):
+        self.run_worker(self._prepare_worker, thread=True)
+        self.run_worker(self._rating_worker, thread=True)
+
+    # ── 執行緒 1：組候選池 + 口味畫像 ──
+
+    def _build_profile(self, user_novels: dict):
+        """用目前手上的資料重算口味畫像。"""
+        from personalize import build_taste_profile
+        with self._state_lock:
+            novel_info = dict(self._novel_info)
+        self._profile = build_taste_profile(
+            user_novels, bookmarks=self._bookmarks, novel_info=novel_info,
+            normalize=normalize_tag,
+        )
+
+    def _prepare_worker(self, force_profile: bool = False):
+        from recommend import build_candidate_pool, load_novel_info_cache
+        from personalize import (fetch_user_novels, is_profile_stale,
+                                 load_user_novels, novel_key, parse_bookmarks,
+                                 save_user_novels)
+
+        try:
+            if not self._pool:
+                novel_info = load_novel_info_cache(self._cache_dir)
+                pool = [c for c in build_candidate_pool(
+                    self._cache_dir, novel_cache=novel_info) if c.get("enriched")]
+                with self._state_lock:
+                    self._novel_info = novel_info
+                    self._pool = pool
+                    self._pool_by_key = {novel_key(c): c for c in pool}
+
+            # 追蹤清單與書籤每次都重讀，按 u 就能反映剛加的項目
+            self._tracked_keys = {
+                f"{t['provider']}/{t['novel_id']}" for t in load_tracking()
+            }
+            self._bookmarks = parse_bookmarks(self._bookmark_path)
+
+            user_novels = load_user_novels(self._cache_dir)
+            stale = force_profile or is_profile_stale(user_novels)
+
+            # 先用既有快取算一輪，使用者不用等網路。即使完全沒有口味資料也要算，
+            # 相似度一律是 0，列表會退化成「人氣 + 新鮮度」的排序
+            self._build_profile(user_novels)
+            self._prepare_status = "更新閱讀紀錄中..." if stale else ""
+            self._rescore()
+
+            if stale:
+                def on_progress(msg):
+                    self._prepare_status = msg
+                    self.app.call_from_thread(self._update_status_bar)
+
+                user_novels = fetch_user_novels(self.api, on_progress=on_progress)
+                save_user_novels(self._cache_dir, user_novels)
+                self._build_profile(user_novels)
+                self._rescore()
+
+            # 書籤只有連結，標籤查不到的要補抓才能算進口味
+            self._resolve_bookmarks(user_novels)
+
+            if not self._profile.get("tag_weights"):
+                self.app.call_from_thread(
+                    self.notify, "閱讀紀錄、收藏與書籤都是空的，無法建立口味畫像",
+                    severity="warning",
+                )
+        except Exception as e:
+            log.exception("個人化推薦準備失敗")
+            self.app.call_from_thread(
+                self.notify, f"讀取閱讀紀錄失敗: {e}", severity="error"
+            )
+        finally:
+            self._prepare_status = ""
+            self._prepare_done.set()
+            self.app.call_from_thread(self._update_status_bar)
+
+    def _resolve_bookmarks(self, user_novels: dict):
+        """為查不到標籤的書籤補抓小說資訊，抓完重算口味畫像。"""
+        from recommend import fetch_novel_info, save_novel_info_cache
+
+        pending = list(self._profile.get("unresolved_bookmarks") or [])
+        if not pending:
+            return
+
+        fetched = 0
+        for i, key in enumerate(pending):
+            if self._cancel_event.is_set():
+                break
+            self._prepare_status = f"書籤資訊 {i + 1}/{len(pending)}"
+            self.app.call_from_thread(self._update_status_bar)
+            provider, novel_id = key.split("/", 1)
+            info = fetch_novel_info(self.api, provider, novel_id)
+            if not info:
+                continue
+            with self._state_lock:
+                self._novel_info[key] = info
+                save_novel_info_cache(self._cache_dir, self._novel_info)
+            fetched += 1
+
+        if fetched:
+            self._build_profile(user_novels)
+            self._rescore()
+
+    # ── 執行緒 2：補抓原站評價 ──
+
+    def _rating_worker(self):
+        from personalize import novel_key
+        from recommend import fetch_novel_info, save_novel_info_cache
+
+        # 等第一輪評分出爐才知道要補哪幾筆
+        while not self._scored_once.wait(timeout=0.5):
+            if self._cancel_event.is_set():
+                self._rating_done.set()
+                return
+
+        with self._state_lock:
+            targets = [novel_key(c) for c in self._scored
+                       if not c.get("has_rating")][:self.RATING_FETCH_LIMIT]
+
+        if not targets:
+            self._rating_done.set()
+            self.app.call_from_thread(self._update_status_bar)
+            return
+
+        for i, key in enumerate(targets):
+            if self._cancel_event.is_set():
+                break
+            provider, novel_id = key.split("/", 1)
+            info = fetch_novel_info(self.api, provider, novel_id)
+            if info:
+                # 書籤補抓那邊也會寫這份快取，共用同一個 dict 才不會互相覆蓋
+                with self._state_lock:
+                    self._novel_info[key] = info
+                    save_novel_info_cache(self._cache_dir, self._novel_info)
+                    cand = self._pool_by_key.get(key)
+                    if cand:
+                        cand["points"] = info.get("points", 0)
+                        cand["visited"] = info.get("visited", 0)
+                        cand["has_rating"] = True
+                        cand["novel_comment_count"] = info.get("novel_comment_count", 0)
+                        cand["last_updated_at"] = info.get("last_updated_at", 0)
+                        cand["cached_at"] = info.get("cached_at", 0)
+            self._rating_status = f"評價 {i + 1}/{len(targets)}"
+            # 每筆都重算全部候選太浪費，累積一批再更新
+            if (i + 1) % 20 == 0:
+                self._rescore()
+            else:
+                self.app.call_from_thread(self._update_status_bar)
+
+        self._rescore()
+        self._rating_done.set()
+        self.app.call_from_thread(self._update_status_bar)
+
+    # ── 評分 ──
+
+    def _excluded_keys(self) -> set[str]:
+        """依目前排除模式算出要略過的小說。"""
+        mode = self.EXCLUDE_MODES[self._exclude_index][1]
+        seen = self._profile.get("seen", {})
+        if mode == "none":
+            return set()
+        if mode == "saved":
+            return {k for k, kind in seen.items()
+                    if kind in ("favorite", "bookmark")}
+        return set(seen) | self._tracked_keys
+
+    def _rescore(self):
+        """在背景執行緒重算分數，算完才請主執行緒更新表格。"""
+        from personalize import novel_key, score_candidates
+
+        with self._state_lock:
+            pool = list(self._pool)
+        excluded = self._excluded_keys()
+        candidates = [c for c in pool if novel_key(c) not in excluded]
+        score_candidates(candidates, self._profile, normalize=normalize_tag)
+
+        with self._state_lock:
+            self._scored = candidates
+        self._scored_once.set()
+        self.app.call_from_thread(self._apply_scored)
+
+    def _apply_scored(self):
+        with self._state_lock:
+            self._items_original = list(self._scored)
+        self._apply_sort()
+        self._refresh_table()
+
+    # ── 表格 ──
+
+    def _get_filtered_items(self):
+        """回傳過濾後的 (原始索引, item) 列表。"""
+        filter_lower = self.filter_text.lower()
+        type_filter = self.TYPE_FILTERS[self._type_filter_index][1]
+        result = []
+        for i, item in enumerate(self.items):
+            if filter_lower and filter_lower not in self._get_display_title(item).lower():
+                continue
+            if self._tag_filter:
+                item_tags = {normalize_tag(t) for t in item.get("keywords") or []}
+                if not all(group & item_tags for group in self._tag_filter):
+                    continue
+            if type_filter and item.get("novel_type", "") != type_filter:
+                continue
+            result.append((i, item))
+        return result
+
+    def _refresh_table(self):
+        filtered = self._get_filtered_items()
+        self.total_pages = max(1, -(-len(filtered) // self.PAGE_SIZE))
+        if self.current_page >= self.total_pages:
+            self.current_page = max(0, self.total_pages - 1)
+
+        start = self.current_page * self.PAGE_SIZE
+        page_items = filtered[start:start + self.PAGE_SIZE]
+
+        table = self.query_one("#novel-table", DataTable)
+        prev_cursor = table.cursor_row if table.row_count > 0 else 0
+        table.clear()
+        for i, item in page_items:
+            mark = "*" if i in self.marked else " "
+            row_data = self._get_row_data(item)
+            if self._is_r18(item):
+                row_data = tuple(
+                    Text(str(cell), style="bold magenta") for cell in row_data
+                )
+                mark = Text(mark, style="bold magenta")
+            table.add_row(mark, *row_data, key=str(i))
+        if table.row_count > 0:
+            table.move_cursor(row=min(prev_cursor, table.row_count - 1))
+        self._update_status_bar()
+
+    def action_prev_page(self):
+        if self.current_page > 0:
+            self.current_page -= 1
+            self._refresh_table()
+
+    def action_next_page(self):
+        if self.current_page + 1 < self.total_pages:
+            self.current_page += 1
+            self._refresh_table()
+
+    def _update_status_bar(self):
+        parts = [
+            f"  第 {self.current_page + 1}/{self.total_pages} 頁",
+            f"共 {len(self.items)} 筆",
+            f"排序: {self.SORT_MODES[self._sort_index][0]}",
+        ]
+
+        if self._prepare_status:
+            parts.append(self._prepare_status)
+        elif self._profile:
+            parts.append(
+                f"口味: 收藏 {self._profile.get('favorite_count', 0)}"
+                f" + 紀錄 {self._profile.get('history_count', 0)}"
+                f" + 書籤 {self._profile.get('bookmark_count', 0)}"
+            )
+
+        if self._rating_status:
+            if self._rating_done.is_set():
+                parts.append("評價補齊完成")
+            else:
+                parts.append(self._rating_status)
+
+        parts.append(f"排除: {self.EXCLUDE_MODES[self._exclude_index][0]}")
+
+        if self._tag_filter:
+            parts.append(f"標籤篩選: {len(self._tag_filter)} 組")
+        type_name = self.TYPE_FILTERS[self._type_filter_index][0]
+        if type_name != "全部":
+            parts.append(f"狀態: {type_name}")
+
+        self.query_one("#status-bar", Label).update("    ".join(parts))
+
+    def _get_display_title(self, item: dict) -> str:
+        title = " ".join(item.get("title", "").split())
+        return normalize_for_table(_get_s2twp().convert(title))
+
+    def _get_row_data(self, item: dict) -> tuple:
+        title = truncate_to_width(self._get_display_title(item), self.TITLE_WIDTH)
+        match_tags = ", ".join(item.get("match_tags") or [])
+        match_tags = truncate_to_width(
+            normalize_for_table(match_tags), self.MATCH_TAG_WIDTH)
+        novel_type = item.get("novel_type", "")
+        status = {"已完结": "完結", "连载中": "連載", "短篇": "短篇"}.get(novel_type, "")
+        last_updated_at = item.get("last_updated_at", 0)
+        updated_str = (datetime.datetime.fromtimestamp(last_updated_at)
+                       .strftime("%Y-%m-%d") if last_updated_at else "")
+        return (
+            title,
+            f"{item.get('score', 0):.1f}",
+            status,
+            updated_str,
+            str(item.get("total_count", 0)),
+            str(item.get("novel_comment_count", 0)),
+            str(item.get("points", 0)) if item.get("has_rating") else "-",
+            match_tags,
+        )
+
+    def _get_selected_item(self) -> dict | None:
+        table = self.query_one("#novel-table", DataTable)
+        if table.row_count == 0:
+            return None
+        idx = int(list(table.rows.keys())[table.cursor_row].value)
+        if 0 <= idx < len(self.items):
+            return self.items[idx]
+        return None
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected):
+        self.action_open_in_browser()
+
+    def action_cycle_type_filter(self):
+        self._type_filter_index = (self._type_filter_index + 1) % len(self.TYPE_FILTERS)
+        self.current_page = 0
+        self._refresh_table()
+
+    def action_cycle_exclude(self):
+        self._exclude_index = (self._exclude_index + 1) % len(self.EXCLUDE_MODES)
+        self.current_page = 0
+        threading.Thread(target=self._rescore, daemon=True).start()
+
+    def action_refresh_profile(self):
+        """重抓閱讀紀錄與收藏（忽略快取的新鮮度）。"""
+        if not self._prepare_done.is_set():
+            self.notify("正在讀取閱讀紀錄，請稍候")
+            return
+        self._prepare_done.clear()
+        self._prepare_status = "重抓閱讀紀錄中..."
+        self._update_status_bar()
+        self.run_worker(
+            lambda: self._prepare_worker(force_profile=True), thread=True
+        )
+
+    def action_cancel_filter_or_back(self):
+        if self._filtering:
+            self._filtering = False
+            filter_input = self.query_one("#filter-input", Input)
+            filter_input.display = False
+            filter_input.value = ""
+            self.filter_text = ""
+            self._refresh_table()
+            self.query_one("#novel-table", DataTable).focus()
+        else:
+            self._cancel_event.set()
+            self.app.pop_screen()
+
+    def on_unmount(self):
+        self._cancel_event.set()
+
+
 # ── 追蹤清單頁 ──
 
 class TrackingScreen(NovelListScreen):
@@ -1599,6 +2014,7 @@ class NoveliaApp(App):
         yield OptionList(
             Option("搜尋小說", id="search"),
             Option("追蹤清單", id="tracking"),
+            Option("個人化推薦", id="auto-recommend"),
             Option("論壇推薦統計", id="recommend"),
             Option("論壇推薦統計（完整掃描）", id="recommend-full"),
             Option("離開", id="quit"),
@@ -1615,6 +2031,8 @@ class NoveliaApp(App):
         option_id = event.option.id
         if option_id == "search":
             self.push_screen(SearchFormScreen(self.api, self.cache_dir))
+        elif option_id == "auto-recommend":
+            self.push_screen(AutoRecommendScreen(self.api, self.cache_dir))
         elif option_id == "tracking":
             self.push_screen(TrackingScreen(self.api, self.cache_dir))
         elif option_id == "recommend":
