@@ -26,15 +26,15 @@ PROFILE_TTL = 12 * 60 * 60
 
 PAGE_SIZE = 30
 
-# 收藏代表「明確喜歡」，比單純讀過重
-FAVORITE_WEIGHT = 3.0
+# 收藏是最強的訊號：會放進收藏夾的通常是讀完而且很喜歡的，權重拉到最高
+FAVORITE_WEIGHT = 4.0
 # 閱讀紀錄按最後閱讀時間衰減，半衰期 90 天
 HISTORY_HALF_LIFE_DAYS = 90
 # 衰減到 0 會讓舊紀錄完全失聲，保留一個底線
 HISTORY_BASE_WEIGHT = 0.3
-# 書籤也是「自己存起來」的明確訊號，但沒有「讀到哪」的資訊，略低於收藏；
+# 書籤混了「準備要看」與「已看完」，不等於喜歡，份量只比讀過高一點；
 # ADD_DATE 的跨度可以到好幾年，衰減的半衰期拉長到一年
-BOOKMARK_WEIGHT = 2.5
+BOOKMARK_WEIGHT = 1.5
 BOOKMARK_HALF_LIFE_DAYS = 365
 BOOKMARK_BASE_WEIGHT = 0.4
 
