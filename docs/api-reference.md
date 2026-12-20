@@ -2,6 +2,33 @@
 
 小說相關 Base URL: `https://n.novelia.cc/api`
 論壇相關 Base URL: `https://forum.novelia.cc/api/v1`
+登入相關 Base URL: `https://auth.novelia.cc/api/v1`
+
+---
+
+## 0. 登入
+
+**POST** `/auth/login`（注意是 auth.novelia.cc，和小說站、論壇都不同站）
+
+```json
+{ "username": "string", "password": "string", "app": "n" }
+```
+
+| 參數 | 型別 | 說明 |
+|------|------|------|
+| `app` | string | 權杖的目標應用：`n`(小說站)、`f`(論壇) |
+
+**回應：** body 直接就是存取權杖（JWT 字串），不是 JSON。帳密有問題時回
+4xx，原因寫在 body（例如 `用户不存在`）。
+
+權杖的 payload 可以 base64 解出 `sub`(帳號)、`role`、`exp`(到期 Unix 秒數)，
+目前有效期為 7 天。本工具在 `api.py` 依 `exp` 自動重新登入，到期前 5 分鐘
+或遇到 401 時換新權杖。
+
+> 小說站的端點全部需要 `Authorization: Bearer {token}`；論壇端點（含小說
+> 留言）則是公開的，不帶權杖也能讀。另有 `POST /auth/refresh?app={app}`
+> 與 `POST /auth/logout`，靠登入時寫入的 cookie 運作，本工具直接重新登入
+> 就夠用，沒有實作。
 
 ---
 
@@ -279,8 +306,8 @@
 
 ## 待確認事項
 
-- [ ] 小說列表 API 的認證方式（Cookie? Bearer Token?） 
-  - Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhMTQ3ODUyYiIsImF1ZCI6WyJuIl0sImV4cCI6MTc3OTM0Mzg1NSwiaWF0IjoxNzc4NzM5MDU1LCJyb2xlIjoibWVtYmVyIiwiY3JhdCI6MTc3NTAwOTA3M30.2eMkadGzruud22ehOmD-8uE9sI8zj9rr_e0VMHAMFWs
+- [x] 小說列表 API 的認證方式（Cookie? Bearer Token?）
+  - Bearer Token，見「0. 登入」
 
 - [ ] `type`, `level`, `translate`, `sort` 各數值的對應意義
   - 已填寫

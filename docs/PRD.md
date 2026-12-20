@@ -105,8 +105,8 @@
 
 ### 認證
 
-- Bearer Token 儲存於 `config.json`。
-- Token 過期時（API 回傳 401），提醒使用者更新 Token。
+- 帳號密碼儲存於 `config.json`，啟動時向 `auth.novelia.cc` 登入取得 Bearer Token。
+- Token 快過期或 API 回傳 401 時自動重新登入，不需手動更新 Token。
 
 ### 技術選型
 
@@ -125,7 +125,8 @@
 
 ```json
 {
-  "token": "Bearer eyJhbGciOiJIUzI1NiIs...",
+  "username": "your_name",
+  "password": "your_password",
   "cache_dir": "./cache",
   "forum_scan_interval": 5
 }
@@ -133,7 +134,9 @@
 
 | 欄位 | 說明 |
 |------|------|
-| `token` | Novelia API 的 Bearer Token |
+| `username` | Novelia 帳號 |
+| `password` | Novelia 密碼 |
+| `token` | 選填，手動指定 Bearer Token；過期後沒有帳密就無法自動換新 |
 | `cache_dir` | 快取檔案存放路徑 |
 | `forum_scan_interval` | 論壇文章掃描間隔秒數（預設 5 秒），不含留言請求 |
 
