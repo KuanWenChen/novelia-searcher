@@ -1,10 +1,17 @@
+import base64
+import json
 import re
+import threading
+import time
 from datetime import datetime
 
 import httpx
 
 BASE_URL = "https://n.novelia.cc/api"
 FORUM_BASE_URL = "https://forum.novelia.cc/api/v1"
+AUTH_BASE_URL = "https://auth.novelia.cc/api/v1"
+AUTH_APP = "n"  # 權杖的目標應用，小說站為 "n"（論壇的 "f" 用不到，端點都是公開的）
+TOKEN_REFRESH_MARGIN = 300  # 權杖剩不到這秒數就先換新的
 FORUM_CATEGORY = "novel"
 DEFAULT_PROVIDERS = "kakuyomu,syosetu,novelup,hameln,pixiv,alphapolis"
 
@@ -38,24 +45,104 @@ def _normalize_post(post: dict) -> dict:
     }
 
 
+def login(username: str, password: str, app: str = AUTH_APP) -> str:
+    """以帳號密碼登入，回傳存取權杖（JWT 字串）。
+
+    登入服務和小說站、論壇都不同站（auth.novelia.cc），回應的 body 直接
+    就是權杖本身而不是 JSON。帳密有問題時回 4xx，原因寫在 body
+    （例如「用户不存在」）。
+    """
+    resp = httpx.post(
+        f"{AUTH_BASE_URL}/auth/login",
+        json={"username": username, "password": password, "app": app},
+        timeout=30.0,
+    )
+    if resp.is_client_error:
+        raise PermissionError(f"登入失敗：{resp.text.strip() or resp.status_code}")
+    resp.raise_for_status()
+    token = resp.text.strip()
+    if not token:
+        raise PermissionError("登入失敗：伺服器沒有回傳權杖。")
+    return token
+
+
+def token_expiry(token: str) -> int:
+    """取出 JWT 的到期時間（Unix 秒數），無法解析時回傳 0。"""
+    try:
+        payload = token.split(".")[1]
+        padded = payload + "=" * (-len(payload) % 4)
+        return int(json.loads(base64.urlsafe_b64decode(padded))["exp"])
+    except Exception:
+        return 0
+
+
 class NoveliaAPI:
     """小說站（n.novelia.cc）與論壇（forum.novelia.cc）的 API 客戶端。
 
     兩邊的分頁慣例不同（小說站 0-based、論壇 1-based），對外一律用
     0-based，論壇的 +1 在本類別內部處理。
+
+    只有小說站需要認證，權杖快過期或被拒時會用帳密自動重新登入。
     """
 
     FORUM_MAX_PAGE_SIZE = 100
 
-    def __init__(self, token: str, scan_interval: float = 5.0):
+    def __init__(self, token: str = "", scan_interval: float = 5.0,
+                 username: str = "", password: str = ""):
+        """token 可留空，改給 username／password 由本類別自行登入取得。"""
         self.scan_interval = scan_interval
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
-        self.client = httpx.Client(
-            base_url=BASE_URL, headers=headers, timeout=30.0,
-        )
-        self.forum_client = httpx.Client(
-            base_url=FORUM_BASE_URL, headers=headers, timeout=30.0,
-        )
+        self._username = username
+        self._password = password
+        self._token = ""
+        self._token_expires_at = 0
+        self._auth_lock = threading.Lock()
+        self.client = httpx.Client(base_url=BASE_URL, timeout=30.0)
+        self.forum_client = httpx.Client(base_url=FORUM_BASE_URL, timeout=30.0)
+        if token:
+            self._apply_token(token)
+        else:
+            self._ensure_token()
+
+    # ── 認證 ──
+
+    @property
+    def has_credentials(self) -> bool:
+        return bool(self._username and self._password)
+
+    def _apply_token(self, token: str):
+        self._token = token
+        self._token_expires_at = token_expiry(token)
+        for client in (self.client, self.forum_client):
+            client.headers["Authorization"] = f"Bearer {token}"
+
+    def _token_fresh(self) -> bool:
+        """權杖是否還夠用。解不出到期時間時當作堪用（例如手動貼上的權杖）。"""
+        if not self._token:
+            return False
+        if not self._token_expires_at:
+            return True
+        return self._token_expires_at - time.time() > TOKEN_REFRESH_MARGIN
+
+    def _refresh_token(self, stale_token: str | None = None):
+        """用帳密重新登入。沒設定帳密時什麼都不做。
+
+        stale_token 是撞到 401 的那個權杖；進鎖後發現權杖已經被別的執行緒
+        換掉就不重登，避免多個背景執行緒同時撞到 401 時重複登入。
+        """
+        if not self.has_credentials:
+            return
+        with self._auth_lock:
+            if stale_token is not None:
+                if self._token != stale_token:
+                    return
+            elif self._token_fresh():
+                return
+            self._apply_token(login(self._username, self._password))
+
+    def _ensure_token(self):
+        """權杖不存在或快過期時先換新的。"""
+        if not self._token_fresh():
+            self._refresh_token()
 
     def close(self):
         self.client.close()
@@ -63,9 +150,18 @@ class NoveliaAPI:
 
     def _request(self, client: httpx.Client, path: str,
                  params: dict | None = None) -> dict:
+        self._ensure_token()
+        token = self._token
         resp = client.get(path, params=params)
+        if resp.status_code == 401 and self.has_credentials:
+            # 權杖也可能被伺服器提早作廢，重新登入後再試一次
+            self._refresh_token(stale_token=token)
+            resp = client.get(path, params=params)
         if resp.status_code == 401:
-            raise PermissionError("Token 已過期或無效，請更新 config.json 中的 token。")
+            if self.has_credentials:
+                raise PermissionError("登入成功但 API 仍拒絕存取，請確認帳號權限。")
+            raise PermissionError(
+                "Token 已過期或無效，請在 config.json 改填 username／password 自動登入。")
         resp.raise_for_status()
         return resp.json()
 
